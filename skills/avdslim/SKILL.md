@@ -14,7 +14,7 @@ description: Clone and boot an isolated Android emulator for a task, pin command
 2. **Boot.** `SERIAL=$(avdslim boot <name>) || exit 1`. Add `--window` to see it.
 3. **Use.** Pin everything to the serial: `adb -s "$SERIAL" …`, `agent-device … --serial "$SERIAL"`
 4. **New build?** `avdslim install <name> <apk>`
-5. **Done.** `avdslim delete <name> --stop`. To keep it for later: `avdslim shutdown <name>`
+5. **Done.** `avdslim delete <name> --stop`. To keep it for later: `avdslim shutdown <name>` (stopped clones can be swept with `avdslim prune --older-than 7d`)
 
 ## If something goes wrong
 

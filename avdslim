@@ -31,10 +31,39 @@ now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time*1000'; }
 fmt_secs() { awk -v ms="$1" 'BEGIN { printf "%.1fs", ms/1000 }'; }
 utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
+utc_to_epoch() {
+  perl -MTime::Local=timegm -e '
+    my $s = shift // "";
+    $s =~ /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/ or exit 1;
+    my $t = eval { timegm($6, $5, $4, $3, $2 - 1, $1) };
+    defined $t or exit 1;
+    print $t;
+  ' -- "$1"
+}
+
+parse_duration() { # 0 or <N><s|m|h|d|w> -> sets PARSED_SECS
+  local raw="$1" n unit mult
+  if [ "$raw" = 0 ]; then PARSED_SECS=0; return 0; fi
+  [[ $raw =~ ^([1-9][0-9]*)([smhdw])$ ]] || usage_die "invalid duration '$raw' (use e.g. 30m, 12h, 3d, 2w, or 0)"
+  n="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[2]}"
+  case "$unit" in s) mult=1 ;; m) mult=60 ;; h) mult=3600 ;; d) mult=86400 ;; w) mult=604800 ;; esac
+  PARSED_SECS=$((n * mult))
+}
+
+fmt_age() { # seconds -> compact age like 3d, 5h, 12m, 45s
+  local s="$1"
+  if [ "$s" -ge 86400 ]; then echo "$((s / 86400))d"
+  elif [ "$s" -ge 3600 ]; then echo "$((s / 3600))h"
+  elif [ "$s" -ge 60 ]; then echo "$((s / 60))m"
+  else echo "${s}s"
+  fi
+}
+
 # ---------------------------------------------------------------- options (accepted anywhere)
 
-JSON=0; GOLDEN_OK=0; FORCE=0; BOOTED_ONLY=0; WINDOW=0; COLD=0; STOP=0; NO_ANIM=0; OFF=0
+JSON=0; GOLDEN_OK=0; FORCE=0; BOOTED_ONLY=0; WINDOW=0; COLD=0; STOP=0; NO_ANIM=0; OFF=0; DRY_RUN=0
 OPT_TIMEOUT=180
+OLDER_THAN="7d"
 EXCEPT=""; WITH=""; RAM=""
 POS=()
 
@@ -50,9 +79,12 @@ parse_args() {
       --stop) STOP=1 ;;
       --off) OFF=1 ;;
       --no-animations) NO_ANIM=1 ;;
+      --dry-run) DRY_RUN=1 ;;
       -h|--help) cmd_help; exit 0 ;;
       --timeout) [ $# -ge 2 ] || usage_die "$1 needs a value"; OPT_TIMEOUT="$2"; shift ;;
       --timeout=*) OPT_TIMEOUT="${1#*=}" ;;
+      --older-than) [ $# -ge 2 ] || usage_die "$1 needs a value"; OLDER_THAN="$2"; shift ;;
+      --older-than=*) OLDER_THAN="${1#*=}" ;;
       --except|--with|--ram) [ $# -ge 2 ] || usage_die "$1 needs a value"
         case "$1" in --except) EXCEPT="$2" ;; --with) WITH="$2" ;; *) RAM="$2" ;; esac; shift ;;
       --) shift; POS+=("$@"); break ;;
@@ -217,6 +249,8 @@ avdslim <command>:
   install <name> <apk>...          Install one APK or one split-APK set
   shutdown <name>                  Sync and stop; a used clone cold boots next time
   delete <name>... [--stop]        Remove clones; --stop can stop a running clone
+  prune [--older-than DUR] [--dry-run]
+                                   Delete stopped clones unused for DUR (default 7d)
   golden <name> [--off]            Seal a running AVD (sync, record apps, save
                                    snapshot, stop); mark only if stopped; --off unmarks
   slim <name> --golden [--except cat,...] [--with gms] [--off]
@@ -232,7 +266,7 @@ cold boot it with --golden, install with --golden, then shutdown to seal.
 Slim: slim --ram 2048 (stopped), boot --cold, slim, shutdown. Clones inherit it.
 Use --force only to delete a stopped unmanaged AVD.
 
-Use --json with list/status/clone/boot/shutdown/delete. Diagnostics use stderr.
+Use --json with list/status/clone/boot/shutdown/delete/prune. Diagnostics use stderr.
 Exit: 0 success, 1 failure, 2 usage, 3 safety refusal (do not work around it).
 SDK: ANDROID_SDK_ROOT or ANDROID_HOME. Devices: ANDROID_AVD_HOME.
 Logs: ${AVDSLIM_STATE:-${XDG_STATE_HOME:-~/.local/state}/avdslim}/logs/<name>.log
@@ -275,7 +309,7 @@ cmd_list() {
 
 cmd_status() {
   [ ${#POS[@]} -eq 1 ] || usage_die "usage: avdslim status <name>"
-  local name="${POS[0]}" state=stopped serial="" pid="" boot="" marker size ram src created kind target device pkgs slim lowram
+  local name="${POS[0]}" state=stopped serial="" pid="" boot="" marker size ram src created used kind target device pkgs slim lowram
   require_avd "$name"
   if find_running "$name"; then
     state=running; serial="${R_PORT:+emulator-$R_PORT}"; pid="${R_PIDS# }"; pid="${pid%% *}"
@@ -292,14 +326,15 @@ cmd_status() {
   size="$(du -sk "$AVD_DIR" 2>/dev/null | awk '{ print $1 }')"
   src="$(ini_get "$marker" source)"
   created="$(ini_get "$marker" created)"
+  used="$(ini_get "$marker" used)"
   pkgs="$(ini_get "$marker" packages)"
   slim="$(ini_get "$marker" slim)"
   lowram="$(ini_get "$marker" lowram)"
   if [ "$JSON" = 1 ]; then
-    printf '{"name":%s,"state":%s,"serial":%s,"pid":%s,"boot_completed":%s,"kind":%s,"source":%s,"created":%s,"packages":%s,"slim":%s,"lowram":%s,"target":%s,"device":%s,"ram":%s,"path":%s,"size_kb":%s}\n' \
+    printf '{"name":%s,"state":%s,"serial":%s,"pid":%s,"boot_completed":%s,"kind":%s,"source":%s,"created":%s,"used":%s,"packages":%s,"slim":%s,"lowram":%s,"target":%s,"device":%s,"ram":%s,"path":%s,"size_kb":%s}\n' \
       "$(json_str "$name")" "$(json_str "$state")" "$(json_opt "$serial")" "${pid:-null}" \
       "$([ "$boot" = 1 ] && echo true || echo false)" "$(json_str "$kind")" \
-      "$(json_opt "$src")" "$(json_opt "$created")" "$(json_str "$pkgs")" "$(json_str "$slim")" \
+      "$(json_opt "$src")" "$(json_opt "$created")" "$(json_opt "$used")" "$(json_str "$pkgs")" "$(json_str "$slim")" \
       "$([ "$lowram" = 1 ] && echo true || echo false)" \
       "$(json_str "$target")" "$(json_str "$device")" "$(json_str "$ram")" "$(json_str "$AVD_DIR")" "${size:-0}"
   else
@@ -308,6 +343,7 @@ cmd_status() {
     [ "$state" = running ] && echo "booted:   $([ "$boot" = 1 ] && echo yes || echo no)"
     echo "kind:     $kind"
     [ -n "$src" ] && echo "source:   $src ($created)"
+    [ -n "$used" ] && echo "used:     $used"
     [ -n "$pkgs" ] && echo "packages: $pkgs"
     [ -n "$slim" ] && echo "slim:     $slim"
     echo "target:   $target"
@@ -375,7 +411,9 @@ cmd_clone() {
     [ -f "$h" ] || continue
     sed -i '' -E -e "s#/$src_re\.avd/#/$name.avd/#g" -e "s#^(avd\.(name|id) *= *)$src_re\$#\1$name#" "$h" || die "cannot update $h"
   done
-  printf 'source=%s\ncreated=%s\npackages=%s\n%s' "$src" "$(utc_now)" "$pkgs" "${keep:+$keep$'\n'}" > "$tmp/avdslim.managed" || die "cannot mark staged clone"
+  local now_utc
+  now_utc="$(utc_now)"
+  printf 'source=%s\ncreated=%s\nused=%s\npackages=%s\n%s' "$src" "$now_utc" "$now_utc" "$pkgs" "${keep:+$keep$'\n'}" > "$tmp/avdslim.managed" || die "cannot mark staged clone"
   # path.rel is relative to the AVD home's parent; only valid for the standard layout.
   home_parent="$(basename "$AVD_HOME")"
   {
@@ -443,6 +481,7 @@ cmd_boot() {
     pid="${R_PIDS# }"
     wait_for_android "$name" "emulator-$R_PORT" "${pid%% *}"
     verify_apps "$name" "emulator-$R_PORT"
+    [ "$(kind_of "$AVD_DIR")" != clone ] || marker_set "$AVD_DIR/avdslim.managed" used "$(utc_now)"
     emit_boot "$name" "emulator-$R_PORT" 0 running
     return 0
   fi
@@ -505,6 +544,7 @@ cmd_boot() {
   done
   # The golden's apps must be there however the emulator started.
   verify_apps "$name" "$serial"
+  [ "$kind" != clone ] || marker_set "$AVD_DIR/avdslim.managed" used "$(utc_now)"
   ms=$(($(now_ms) - t0))
   note "$name booted as $serial in $(fmt_secs "$ms") (snapshot $snapshot)"
   emit_boot "$name" "$serial" "$ms" "$snapshot"
@@ -541,6 +581,9 @@ cmd_install() {
   else
     "$ADB" -s "emulator-$R_PORT" install-multiple -r -d "${POS[@]:1}"
   fi
+  local rc=$?
+  [ "$rc" -ne 0 ] || [ "$(kind_of "$AVD_DIR")" != clone ] || marker_set "$AVD_DIR/avdslim.managed" used "$(utc_now)"
+  return "$rc"
 }
 
 # ---------------------------------------------------------------- shutdown / golden / delete
@@ -591,8 +634,11 @@ cmd_shutdown() {
   lock_avd "$name"
   require_avd "$name"
   find_running "$name" || { note "$name is not running"; [ "$JSON" = 0 ] || printf '{"name":%s,"stopped":true,"sealed":false,"ms":0}\n' "$(json_str "$name")"; return 0; }
-  [ "$(kind_of "$AVD_DIR")" != golden ] || mode=seal
+  local kind
+  kind="$(kind_of "$AVD_DIR")"
+  [ "$kind" != golden ] || mode=seal
   stop_avd "$name" "$mode"
+  [ "$kind" != clone ] || marker_set "$AVD_DIR/avdslim.managed" used "$(utc_now)"
 }
 
 cmd_golden() {
@@ -710,6 +756,88 @@ cmd_delete() {
   if [ ${#POS[@]} = 1 ]; then echo "$results"; else echo "[$results]"; fi
 }
 
+# Prune stopped task clones whose last-used (or creation) timestamp exceeds --older-than.
+# Never touches running clones, goldens, or unmanaged AVDs, and skips locked AVDs.
+cmd_prune() {
+  [ ${#POS[@]} -eq 0 ] || usage_die "usage: avdslim prune [--older-than DUR] [--dry-run] [--json]"
+  local max_age now f name dir ts_str ts age results="" count=0
+  parse_duration "$OLDER_THAN"
+  max_age="$PARSED_SECS"
+  now="$(date +%s)"
+  mkdir -p "$STATE_DIR/locks" || die "cannot create $STATE_DIR/locks"
+  for f in "$AVD_HOME"/*.ini; do
+    [ -f "$f" ] || continue
+    name="${f##*/}"; name="${name%.ini}"
+    valid_name "$name" || continue
+    dir="$(ini_get "$f" path)"
+    [ -n "$dir" ] || dir="$AVD_HOME/$name.avd"
+    [ -f "$dir/config.ini" ] || continue
+    [ "$(kind_of "$dir")" = clone ] || continue
+    find_running "$name" && continue
+    ts_str="$(ini_get "$dir/avdslim.managed" used)"
+    [ -n "$ts_str" ] || ts_str="$(ini_get "$dir/avdslim.managed" created)"
+    if ! ts="$(utc_to_epoch "$ts_str")"; then
+      warn "skipping '$name': missing or invalid timestamp"
+      continue
+    fi
+    age=$((now - ts)); [ "$age" -ge 0 ] || age=0
+    [ "$age" -ge "$max_age" ] || continue
+    exec 8>>"$STATE_DIR/locks/avd-$name" || { warn "skipping '$name': cannot open lock"; continue; }
+    if ! try_lock exclusive <&8; then
+      exec 8>&-
+      warn "skipping '$name': busy"
+      continue
+    fi
+    # Re-verify under lock so a concurrent boot/shutdown cannot race with deletion.
+    unset PS_SNAP
+    if ! safe_avd_dir "$name" "$dir"; then
+      warn "skipping '$name': not a plain <name>.avd directory inside $AVD_HOME"
+      exec 8>&-
+      continue
+    fi
+    if [ "$(kind_of "$dir")" != clone ] || find_running "$name"; then
+      exec 8>&-
+      continue
+    fi
+    ts_str="$(ini_get "$dir/avdslim.managed" used)"
+    [ -n "$ts_str" ] || ts_str="$(ini_get "$dir/avdslim.managed" created)"
+    if ! ts="$(utc_to_epoch "$ts_str")"; then
+      exec 8>&-
+      continue
+    fi
+    age=$((now - ts)); [ "$age" -ge 0 ] || age=0
+    if [ "$age" -lt "$max_age" ]; then
+      exec 8>&-
+      continue
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+      count=$((count + 1))
+      if [ "$JSON" = 1 ]; then
+        results="${results:+$results,}{\"name\":$(json_str "$name"),\"age_seconds\":$age,\"deleted\":false}"
+      else
+        echo "would prune $name (idle $(fmt_age "$age"))"
+      fi
+    else
+      if rm -rf -- "$dir" && rm -f -- "$AVD_HOME/$name.ini" "$STATE_DIR/logs/$name.log"; then
+        count=$((count + 1))
+        if [ "$JSON" = 1 ]; then
+          results="${results:+$results,}{\"name\":$(json_str "$name"),\"age_seconds\":$age,\"deleted\":true}"
+        else
+          echo "pruned $name (idle $(fmt_age "$age"))"
+        fi
+      else
+        warn "could not remove '$name'"
+      fi
+    fi
+    exec 8>&-
+  done
+  if [ "$JSON" = 1 ]; then
+    echo "[$results]"
+  elif [ "$count" = 0 ]; then
+    echo "nothing to prune (older than $OLDER_THAN)"
+  fi
+}
+
 # ---------------------------------------------------------------- main
 
 main() {
@@ -722,7 +850,7 @@ main() {
     version|--version) echo "avdslim $AVDSLIM_VERSION"; exit 0 ;;
   esac
   case "$cmd" in
-    list|ls|status|clone|boot|shutdown|stop|delete|rm) ;;
+    list|ls|status|clone|boot|shutdown|stop|delete|rm|prune) ;;
     install|golden|serial|slim) [ "$JSON" = 0 ] || usage_die "--json is not supported by $cmd" ;;
     *) usage_die "unknown command: $cmd" ;;
   esac
@@ -735,6 +863,7 @@ main() {
     serial) cmd_serial ;;
     shutdown|stop) cmd_shutdown ;;
     delete|rm) cmd_delete ;;
+    prune) cmd_prune ;;
     install) cmd_install ;;
     golden) cmd_golden ;;
     slim) cmd_slim ;;

@@ -46,6 +46,7 @@ SERIAL=$(avdslim boot SUBS-421-renter)    # add --window to see it
 adb -s "$SERIAL" ...                      # pin every command to the serial
 avdslim install SUBS-421-renter app.apk   # optional: a newer build
 avdslim delete SUBS-421-renter --stop     # when the task is done
+avdslim prune --older-than 3d             # remove stopped clones idle > 3d (default 7d)
 ```
 
 **Good to know**
@@ -101,7 +102,7 @@ avdslim shutdown MyGolden                   # seal; clones inherit it
 | | |
 | --- | --- |
 | Help | `avdslim --help` |
-| JSON output | `--json` on `list`, `status`, `clone`, `boot`, `shutdown`, `delete` |
+| JSON output | `--json` on `list`, `status`, `clone`, `boot`, `shutdown`, `delete`, `prune` |
 | Exit codes | `0` ok · `1` failed · `2` usage · `3` refused for safety |
 | Environment | `ANDROID_SDK_ROOT`, `ANDROID_AVD_HOME`, `AVDSLIM_STATE` (logs and locks) |
 | Tests | `make check` |
