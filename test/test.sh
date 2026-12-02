@@ -305,6 +305,57 @@ t "running AVD still on disk and alive" eval '[ -d "$ANDROID_AVD_HOME/Hand_Made.
 check "shutdown the hand-made AVD" 0 "$AVDSLIM" shutdown Hand_Made
 check "delete --force of a stopped unmanaged AVD" 0 "$AVDSLIM" delete Hand_Made --force
 
+# --- prune: stale stopped clones only; never running, golden, unmanaged, or locked
+"$AVDSLIM" clone Base stale-used >/dev/null
+"$AVDSLIM" clone Base stale-legacy >/dev/null
+"$AVDSLIM" clone Base fresh-clone >/dev/null
+"$AVDSLIM" clone Base running-old >/dev/null
+"$AVDSLIM" clone Base locked-old >/dev/null
+"$AVDSLIM" clone Base bad-ts >/dev/null
+t "clone records used timestamp" grep -q '^used=' "$ANDROID_AVD_HOME/stale-used.avd/avdslim.managed"
+check "status --json includes used" 0 "$AVDSLIM" status stale-used --json; is_json "status used"; contains '"used":"'
+sed -i '' 's/^used=.*/used=2020-01-01T00:00:00Z/' "$ANDROID_AVD_HOME/stale-used.avd/avdslim.managed"
+# Legacy clone without used= falls back to created=
+sed -i '' '/^used=/d; s/^created=.*/created=2020-01-01T00:00:00Z/' "$ANDROID_AVD_HOME/stale-legacy.avd/avdslim.managed"
+sed -i '' 's/^used=.*/used=2020-01-01T00:00:00Z/' "$ANDROID_AVD_HOME/running-old.avd/avdslim.managed"
+sed -i '' 's/^used=.*/used=2020-01-01T00:00:00Z/' "$ANDROID_AVD_HOME/locked-old.avd/avdslim.managed"
+sed -i '' 's/^used=.*/used=not-a-date/; s/^created=.*/created=not-a-date/' "$ANDROID_AVD_HOME/bad-ts.avd/avdslim.managed"
+# Shutting down an already-stopped clone must not reset its used timestamp
+check "shutdown stopped clone keeps old used timestamp" 0 "$AVDSLIM" shutdown stale-used
+t "used timestamp preserved when already stopped" grep -qx 'used=2020-01-01T00:00:00Z' "$ANDROID_AVD_HOME/stale-used.avd/avdslim.managed"
+# Booting a clone refreshes used= and protects it while running
+"$AVDSLIM" boot running-old >/dev/null 2>&1
+sed -i '' 's/^used=.*/used=2020-01-01T00:00:00Z/' "$ANDROID_AVD_HOME/running-old.avd/avdslim.managed"
+# Lock locked-old so prune skips it cleanly
+rm -f "$TMP/ready"; mkfifo "$TMP/ready"
+perl -MFcntl=:flock -e 'open my $f, ">>", $ARGV[0] or die; flock($f,LOCK_EX) or die; print "ready\n"; close STDOUT; sleep 60' \
+  "$AVDSLIM_STATE/locks/avd-locked-old" > "$TMP/ready" & plocker=$!
+read -r _ < "$TMP/ready" || exit 1
+check "prune --dry-run reports stale clones without deleting" 0 "$AVDSLIM" prune --older-than 3d --dry-run --json
+is_json "prune dry-run"; contains '"name":"stale-used"'; contains '"name":"stale-legacy"'; contains '"deleted":false'
+t "dry-run left stale-used on disk" test -d "$ANDROID_AVD_HOME/stale-used.avd"
+check "prune deletes stale stopped clones only" 0 "$AVDSLIM" prune --older-than 3d --json
+is_json "prune"; contains '"name":"stale-used"'; contains '"name":"stale-legacy"'; contains '"deleted":true'
+t "stale-used deleted" test ! -e "$ANDROID_AVD_HOME/stale-used.avd"
+t "stale-legacy deleted" test ! -e "$ANDROID_AVD_HOME/stale-legacy.avd"
+t "fresh-clone untouched" test -d "$ANDROID_AVD_HOME/fresh-clone.avd"
+t "running-old untouched" test -d "$ANDROID_AVD_HOME/running-old.avd"
+t "locked-old untouched" test -d "$ANDROID_AVD_HOME/locked-old.avd"
+t "bad-ts untouched" test -d "$ANDROID_AVD_HOME/bad-ts.avd"
+t "golden Base untouched by prune" test -d "$ANDROID_AVD_HOME/Base.avd"
+kill -9 "$plocker"; wait "$plocker" 2>/dev/null
+"$AVDSLIM" shutdown running-old >/dev/null 2>&1
+t "shutdown refreshes used timestamp" eval '! grep -qx "used=2020-01-01T00:00:00Z" "$ANDROID_AVD_HOME/running-old.avd/avdslim.managed"'
+check "prune --older-than 0 deletes remaining stopped clones" 0 "$AVDSLIM" prune --older-than 0
+t "fresh-clone pruned at 0" test ! -e "$ANDROID_AVD_HOME/fresh-clone.avd"
+t "running-old pruned at 0" test ! -e "$ANDROID_AVD_HOME/running-old.avd"
+t "locked-old pruned at 0" test ! -e "$ANDROID_AVD_HOME/locked-old.avd"
+t "bad-ts still untouched" test -d "$ANDROID_AVD_HOME/bad-ts.avd"
+"$AVDSLIM" delete bad-ts >/dev/null 2>&1
+check "prune rejects bad duration" 2 "$AVDSLIM" prune --older-than soon
+check "prune rejects 0d" 2 "$AVDSLIM" prune --older-than 0d
+check "prune rejects extra args" 2 "$AVDSLIM" prune Base
+
 # --- misc
 check "golden --off" 0 "$AVDSLIM" golden Base --off
 check "un-goldened AVD is unmanaged again" 3 "$AVDSLIM" delete Base
